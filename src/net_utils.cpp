@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -143,6 +144,11 @@ std::optional<std::string> recv_frame(int fd) {
         received += static_cast<std::size_t>(n);
     }
     return payload;
+}
+
+void set_tcp_nodelay(int fd) {
+    int yes = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 }
 
 void close_socket(int fd) {

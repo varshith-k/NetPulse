@@ -45,6 +45,12 @@ void Server::run() {
     std::signal(SIGTERM, signal_handler);
 
     logger_.info("server_started", "tcp_port=" + std::to_string(port_));
+
+    const unsigned worker_count = std::max(2u, std::thread::hardware_concurrency());
+    for (unsigned i = 0; i < worker_count; ++i) {
+        worker_threads_.emplace_back(&Server::worker_loop, this);
+    }
+
     accept_thread_ = std::thread(&Server::accept_loop, this);
     metrics_thread_ = std::thread(&Server::metrics_loop, this);
     if (udp_heartbeat_) {
@@ -66,7 +72,7 @@ void Server::stop() {
     }
 
     {
-        std::lock_guard<std::mutex> lock(clients_mutex_);
+        std::lock_guard<std::shared_mutex> lock(clients_mutex_);
         for (auto& [_, client] : clients_) {
             client->connected.store(false);
             close_socket(client->fd);
@@ -74,9 +80,16 @@ void Server::stop() {
         clients_.clear();
     }
 
+    pending_cv_.notify_all();
+
     if (accept_thread_.joinable()) accept_thread_.join();
     if (metrics_thread_.joinable()) metrics_thread_.join();
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+    for (auto& w : worker_threads_) {
+        if (w.joinable()) w.join();
+    }
+    worker_threads_.clear();
+
     if (was_running) {
         logger_.info("server_stopped", metrics_.snapshot_json());
     }
@@ -94,11 +107,39 @@ void Server::accept_loop() {
             continue;
         }
 
+        set_tcp_nodelay(client_fd);
+
         auto session = std::make_shared<ClientSession>();
         session->fd = client_fd;
         session->endpoint = peer_name(client_fd);
         logger_.info("connection_open", "endpoint=" + session->endpoint);
-        std::thread(&Server::handle_client, this, session).detach();
+
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            pending_clients_.push(session);
+        }
+        pending_cv_.notify_one();
+    }
+}
+
+void Server::worker_loop() {
+    while (running_.load()) {
+        std::shared_ptr<ClientSession> session;
+        {
+            std::unique_lock<std::mutex> lock(pending_mutex_);
+            pending_cv_.wait(lock, [this] {
+                return !pending_clients_.empty() || !running_.load();
+            });
+            if (!running_.load() && pending_clients_.empty()) {
+                break;
+            }
+            if (pending_clients_.empty()) {
+                continue;
+            }
+            session = pending_clients_.front();
+            pending_clients_.pop();
+        }
+        handle_client(session);
     }
 }
 
@@ -161,11 +202,7 @@ void Server::handle_client(std::shared_ptr<ClientSession> session) {
                 logger_.warn("join_required", "endpoint=" + session->endpoint);
                 break;
             }
-            session->name = assign_name(trim(message.sender.empty() ? message.body : message.sender));
-            {
-                std::lock_guard<std::mutex> lock(clients_mutex_);
-                clients_[session->name] = session;
-            }
+            register_session(session, trim(message.sender.empty() ? message.body : message.sender));
             metrics_.client_connected();
             registered = true;
             logger_.info("client_joined", "name=" + session->name + " endpoint=" + session->endpoint);
@@ -215,7 +252,7 @@ void Server::route_message(const std::shared_ptr<ClientSession>& session, const 
     if (message.type == MessageType::Direct && !message.target.empty()) {
         std::shared_ptr<ClientSession> target;
         {
-            std::lock_guard<std::mutex> lock(clients_mutex_);
+            std::shared_lock<std::shared_mutex> lock(clients_mutex_);
             auto it = clients_.find(message.target);
             if (it != clients_.end()) {
                 target = it->second;
@@ -243,7 +280,7 @@ void Server::route_message(const std::shared_ptr<ClientSession>& session, const 
 void Server::broadcast(const Message& message, const std::string& exclude_name) {
     std::vector<std::shared_ptr<ClientSession>> targets;
     {
-        std::lock_guard<std::mutex> lock(clients_mutex_);
+        std::shared_lock<std::shared_mutex> lock(clients_mutex_);
         for (const auto& [name, client] : clients_) {
             if (name != exclude_name) {
                 targets.push_back(client);
@@ -277,7 +314,7 @@ bool Server::send_to(const std::shared_ptr<ClientSession>& session, const Messag
 void Server::remove_client(const std::string& name, int fd) {
     bool removed = false;
     {
-        std::lock_guard<std::mutex> lock(clients_mutex_);
+        std::lock_guard<std::shared_mutex> lock(clients_mutex_);
         auto it = clients_.find(name);
         if (it != clients_.end() && it->second->fd == fd) {
             it->second->connected.store(false);
@@ -296,15 +333,16 @@ void Server::remove_client(const std::string& name, int fd) {
     }
 }
 
-std::string Server::assign_name(const std::string& requested) {
+void Server::register_session(std::shared_ptr<ClientSession>& session, const std::string& requested) {
     const std::string base = requested.empty() ? "client" : requested;
     std::string candidate = base;
     int suffix = 2;
-    std::lock_guard<std::mutex> lock(clients_mutex_);
+    std::lock_guard<std::shared_mutex> lock(clients_mutex_);
     while (clients_.find(candidate) != clients_.end()) {
         candidate = base + "_" + std::to_string(suffix++);
     }
-    return candidate;
+    session->name = candidate;
+    clients_[candidate] = session;
 }
 
 } // namespace netpulse

@@ -5,12 +5,16 @@
 #include "protocol.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace netpulse {
 
@@ -32,6 +36,7 @@ public:
 
 private:
     void accept_loop();
+    void worker_loop();
     void metrics_loop();
     void udp_heartbeat_loop();
     void handle_client(std::shared_ptr<ClientSession> session);
@@ -39,7 +44,7 @@ private:
     void broadcast(const Message& message, const std::string& exclude_name = "");
     bool send_to(const std::shared_ptr<ClientSession>& session, const Message& message);
     void remove_client(const std::string& name, int fd);
-    std::string assign_name(const std::string& requested);
+    void register_session(std::shared_ptr<ClientSession>& session, const std::string& requested);
 
     std::uint16_t port_;
     bool udp_heartbeat_;
@@ -49,11 +54,18 @@ private:
     std::atomic<std::uint64_t> next_message_id_;
     Logger& logger_;
     Metrics metrics_;
-    std::mutex clients_mutex_;
+
+    mutable std::shared_mutex clients_mutex_;
     std::unordered_map<std::string, std::shared_ptr<ClientSession>> clients_;
+
+    std::mutex pending_mutex_;
+    std::condition_variable pending_cv_;
+    std::queue<std::shared_ptr<ClientSession>> pending_clients_;
+
     std::thread accept_thread_;
     std::thread metrics_thread_;
     std::thread heartbeat_thread_;
+    std::vector<std::thread> worker_threads_;
 };
 
 } // namespace netpulse
