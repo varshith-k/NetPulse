@@ -22,6 +22,7 @@ bool send_all(int fd, const void* data, std::size_t length);
 bool send_frame(int fd, const std::string& payload);
 std::optional<std::string> recv_frame(int fd);
 
+void set_nonblocking(int fd);
 void set_tcp_nodelay(int fd);
 void close_socket(int fd);
 std::string peer_name(int fd);

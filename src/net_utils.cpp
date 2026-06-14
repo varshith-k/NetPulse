@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <sstream>
 #include <stdexcept>
@@ -144,6 +145,10 @@ std::optional<std::string> recv_frame(int fd) {
         received += static_cast<std::size_t>(n);
     }
     return payload;
+}
+
+void set_nonblocking(int fd) {
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 }
 
 void set_tcp_nodelay(int fd) {
